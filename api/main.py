@@ -8,7 +8,9 @@ import os
 from starlette.middleware.base import BaseHTTPMiddleware
 import time
 from collections import defaultdict
+import re
 from fastapi.middleware.cors import CORSMiddleware
+
 
 app = FastAPI(title="Recipe Recommendation API")
 
@@ -27,11 +29,12 @@ class CustomMiddleWare(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
 
-        # Skip rate limiting for docs
-        if path in self.exempt_paths:
+        # Skip rate limiting for docs and images
+        if path in self.exempt_paths or path.startswith("/images"):
             return await call_next(request)
 
-        client_ip = request.client.host
+        forwarded = request.headers.get("x-forwarded-for")
+        client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
         current_time = time.time()
 
         if current_time - self.rate_limit_records[client_ip] < 0.5:
@@ -78,6 +81,64 @@ df = pd.read_csv(csv_path)
 df_images = pd.read_csv(images_csv_path)
 df_images = df_images.fillna('')
 df_ingredients = pd.read_csv(individual_ingredients_path)
+
+# Pre-index images for fast and comprehensive matching
+clean_images = []
+for u in df_images['url']:
+    url_str = str(u).strip()
+    if url_str:
+        filename = url_str.split('/')[-1].lower()
+        clean_images.append((url_str.lower(), filename, url_str))
+
+def find_recipe_image(name: str) -> str:
+    if not name:
+        return ""
+    c_lower = str(name).strip().lower()
+
+    # 1. Exact slug match in URL
+    for u_low, _, orig in clean_images:
+        if c_lower in u_low:
+            return orig
+
+    # 2. Singular / Plural (remove trailing s)
+    if c_lower.endswith('s'):
+        c_no_s = c_lower[:-1]
+        for u_low, _, orig in clean_images:
+            if c_no_s in u_low:
+                return orig
+
+    # 3. Handle underscores vs hyphens
+    slug_alt = c_lower.replace('-', '_')
+    for u_low, _, orig in clean_images:
+        if slug_alt in u_low:
+            return orig
+
+    # 4. Strip common prefixes
+    for prefix in ('chinese-', 'cantonese-', 'sichuan-', 'easy-', 'homemade-'):
+        if c_lower.startswith(prefix):
+            trimmed = c_lower[len(prefix):]
+            for u_low, _, orig in clean_images:
+                if trimmed in u_low:
+                    return orig
+
+    # 5. Token matching against image filename
+    tokens = [t.rstrip('s') for t in re.split(r'[-_]', c_lower) if len(t) > 2 and t not in ('recipe', 'style')]
+    if len(tokens) >= 2:
+        best_u = ""
+        best_count = 0
+        for u_low, fn, orig in clean_images:
+            match_count = sum(1 for t in tokens if t in fn)
+            if match_count == len(tokens):
+                return orig
+            elif match_count > best_count and match_count >= 2:
+                best_count = match_count
+                best_u = orig
+        if best_count >= len(tokens) - 1 and best_count >= 2:
+            return best_u
+
+    return ""
+
+df["image_url"] = [find_recipe_image(name) for name in df["Name"]]
 
 scaler = joblib.load(scaler_path) 
 kmeans = joblib.load(kmeans_path)
@@ -202,7 +263,7 @@ async def get_cluster_recipes(cluster_id: int):
     if len(recipes) == 0:
         raise HTTPException(status_code=404, detail="Cluster not found")
 
-    columns_to_return = ["Name", "Ingredients_List", "Procedure", "Cluster_Name", "Cluster"] + nutrition_features
+    columns_to_return = ["Name", "image_url", "Ingredients_List", "Procedure", "Cluster_Name", "Cluster"] + nutrition_features
     return recipes[columns_to_return].to_dict("records")
 
 @app.get("/recipes")
@@ -242,10 +303,14 @@ async def get_image(image_name: str):
             regex=False
         )]
         
-    if len(image) == 0:
-        raise HTTPException(status_code=404, detail="Image not found")
-        
-    return image.iloc[0].to_dict()
+    if len(image) > 0:
+        return image.iloc[0].to_dict()
+
+    fallback_url = find_recipe_image(clean_name)
+    if fallback_url:
+        return {"url": fallback_url, "source": ""}
+
+    raise HTTPException(status_code=404, detail="Image not found")
 
 @app.get("/recommend/{recipe_name}")
 async def recommend(recipe_name: str):
@@ -265,7 +330,8 @@ async def recommend(recipe_name: str):
         recommendations.append({
             "Name": df.iloc[idx]["Name"],
             "Cluster": int(df.iloc[idx]["Cluster"]),
-            "Similarity": float(score)
+            "Similarity": float(score),
+            "image_url": df.iloc[idx]["image_url"]
         })
 
     recommendations = sorted(recommendations, key=lambda x: x["Similarity"], reverse=True)
@@ -350,7 +416,8 @@ async def recommend_by_nutrition(
             "Name": row["Name"],
             "Cluster": int(row["Cluster"]),
             "Cluster_Name": row["Cluster_Name"],
-            "Distance": float(distances[idx])
+            "Distance": float(distances[idx]),
+            "image_url": row["image_url"]
         })
 
     return recommendations
@@ -423,7 +490,8 @@ async def recommend_by_weighted_nutrition(
             "Name": row["Name"],
             "Cluster": int(row["Cluster"]),
             "Cluster_Name": row["Cluster_Name"],
-            "Distance": float(distances[idx])
+            "Distance": float(distances[idx]),
+            "image_url": row["image_url"]
         })
 
     return recommendations
