@@ -10,6 +10,7 @@ import time
 from collections import defaultdict
 import re
 from fastapi.middleware.cors import CORSMiddleware
+from sentence_transformers import SentenceTransformer
 
 
 app = FastAPI(title="Recipe Recommendation API")
@@ -73,14 +74,14 @@ images_csv_path = os.path.join(BASE_DIR, "../cleaning/cleaned_image_links.csv")
 scaler_path = os.path.join(BASE_DIR, "../clustering/scaler.joblib")
 kmeans_path = os.path.join(BASE_DIR, "../clustering/kmeans.joblib")
 recipe_embeddings_path = os.path.join(BASE_DIR, "../embeddings/recipe_embeddings.npy")
-ingredients_embeddings_path = os.path.join(BASE_DIR, "../embeddings/ingredient_embeddings.npy")
-individual_ingredients_path = os.path.join(BASE_DIR, "../embeddings/individual_ingredients.csv")
+canonical_embeddings_path = os.path.join(BASE_DIR, "../embeddings/canonical_embeddings.npy")
+canonical_ingredients_path = os.path.join(BASE_DIR, "../embeddings/canonical_ingredients.csv")
 
 
 df = pd.read_csv(csv_path)
 df_images = pd.read_csv(images_csv_path)
 df_images = df_images.fillna('')
-df_ingredients = pd.read_csv(individual_ingredients_path)
+df_canonical = pd.read_csv(canonical_ingredients_path)
 
 # Pre-index images for fast and comprehensive matching
 clean_images = []
@@ -143,7 +144,9 @@ df["image_url"] = [find_recipe_image(name) for name in df["Name"]]
 scaler = joblib.load(scaler_path) 
 kmeans = joblib.load(kmeans_path)
 recipe_embeddings = np.load(recipe_embeddings_path)
-ingredients_embeddings = np.load(ingredients_embeddings_path)
+canonical_embeddings = np.load(canonical_embeddings_path)
+canonical_norms = np.linalg.norm(canonical_embeddings, axis=1)
+embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
 
 df = df.rename(columns={"Saturated Fat": "Saturated_Fat", "Scaled_Saturated Fat": "Scaled_Saturated_Fat"})
 
@@ -163,44 +166,9 @@ scaled_nutrition = df[scaled_features].to_numpy()
 
 dataset_medians = df[nutrition_features].median().to_numpy()
 
-# Map ingredient names to recipe nutritional profiles
-ing_recipe_map = defaultdict(list)
-for idx, row in df.iterrows():
-    try:
-        raw_ings = ast.literal_eval(row['Ingredients_Names'])
-        if isinstance(raw_ings, list):
-            for ing in raw_ings:
-                clean = str(ing).strip().lower()
-                ing_recipe_map[clean].append(idx)
-    except Exception:
-        pass
-
-ing_profiles = []
-for idx, row in df_ingredients.iterrows():
-    name = str(row['ingredient']).strip().lower()
-    rec_indices = ing_recipe_map.get(name, [])
-    if rec_indices:
-        sub_df = df.iloc[rec_indices]
-        calories = float(sub_df['Calories'].median())
-        protein = float(sub_df['Protein'].median())
-        carbs = float(sub_df['Carbohydrates'].median())
-    else:
-        calories = float(df['Calories'].median())
-        protein = float(df['Protein'].median())
-        carbs = float(df['Carbohydrates'].median())
-    ing_profiles.append({
-        'ingredient': row['ingredient'],
-        'Calories': calories,
-        'Protein': protein,
-        'Carbohydrates': carbs
-    })
-
-df_ing_profiles = pd.DataFrame(ing_profiles)
-ing_norms = np.linalg.norm(ingredients_embeddings, axis=1)
-
-std_protein = df_ing_profiles['Protein'].std() or 1.0
-std_calories = df_ing_profiles['Calories'].std() or 1.0
-std_carbs = df_ing_profiles['Carbohydrates'].std() or 1.0
+std_protein = float(df_canonical['Protein'].std() or 1.0)
+std_calories = float(df_canonical['Calories'].std() or 1.0)
+std_carbs = float(df_canonical['Carbohydrates'].std() or 1.0)
 
 
 #helper functions
@@ -503,64 +471,88 @@ def recommend_healthier_ingredients_helper(
     similarity_weight: float = 0.5,
     top_k: int = 10
 ):
-    clean_name = ingredient_name.strip().lower()
-    matches = df_ing_profiles[df_ing_profiles['ingredient'].str.lower() == clean_name]
-    if len(matches) == 0:
-        matches = df_ing_profiles[df_ing_profiles['ingredient'].str.lower().str.contains(clean_name)]
-    if len(matches) == 0:
-        raise HTTPException(status_code=404, detail=f"Ingredient '{ingredient_name}' not found.")
+    clean_name = ingredient_name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Ingredient name must not be empty.")
 
-    target_idx = matches.index[0]
-    target_row = df_ing_profiles.iloc[target_idx]
-    target_vec = ingredients_embeddings[target_idx]
-    target_norm = ing_norms[target_idx]
+    # Encode query using SentenceTransformer
+    query_vec = embedding_model.encode([clean_name])[0]
+    query_norm = np.linalg.norm(query_vec)
+    if query_norm == 0:
+        raise HTTPException(status_code=400, detail="Invalid ingredient vector.")
 
-    if target_norm == 0:
-        sims = np.zeros(len(ingredients_embeddings))
-    else:
-        sims = np.dot(ingredients_embeddings, target_vec) / (ing_norms * target_norm + 1e-9)
+    # Cosine similarities against canonical ingredients
+    sims = np.dot(canonical_embeddings, query_vec) / (canonical_norms * query_norm + 1e-9)
 
-    results = []
+    # Establish baseline target macros from nearest database match
+    target_idx = int(np.argmax(sims))
+    target_row = df_canonical.iloc[target_idx]
+
     w = max(0.0, min(1.0, float(similarity_weight)))
 
-    for idx, row in df_ing_profiles.iterrows():
+    # Words from user query to exclude to prevent self-substitutions (e.g. 'garlic', 'pork')
+    query_tokens = set(w.lower() for w in re.split(r'[\s,/\-\(\)]+', clean_name) if len(w) > 2)
+
+    # Candidate pool: sorted nearest neighbors
+    sorted_candidates = np.argsort(sims)[::-1]
+
+    results = []
+    seen_heads = set()
+
+    for idx in sorted_candidates:
         if idx == target_idx:
             continue
-        sim = float(sims[idx])
-        if sim <= 0:
+        c_row = df_canonical.iloc[idx]
+        c_name = str(c_row['name'])
+        c_tokens = set(w.lower() for w in re.split(r'[\s,/\-\(\)]+', c_name) if len(w) > 2)
+
+        # 1. Filter morphological duplicates of target
+        if query_tokens.intersection(c_tokens):
             continue
 
+        sim = float(sims[idx])
+        if sim < 0.30:
+            break
+
+        # 2. Avoid duplicate variations of the same alternative (e.g. 5 kinds of onion)
+        head_token = c_name.lower().split()[0].replace(',', '')
+        if head_token in seen_heads:
+            continue
+
+        # 3. Macro delta and score calculation
         if goal == 'higher_protein':
-            delta = float(row['Protein'] - target_row['Protein'])
+            delta = float(c_row['Protein'] - target_row['Protein'])
             if delta <= 0:
                 continue
             health_score = float(1.0 / (1.0 + np.exp(-delta / std_protein)))
             target_val = float(target_row['Protein'])
-            alt_val = float(row['Protein'])
+            alt_val = float(c_row['Protein'])
             unit = "g"
         elif goal == 'lower_calorie':
-            delta = float(target_row['Calories'] - row['Calories'])
+            delta = float(target_row['Calories'] - c_row['Calories'])
             if delta <= 0:
                 continue
             health_score = float(1.0 / (1.0 + np.exp(-delta / std_calories)))
             target_val = float(target_row['Calories'])
-            alt_val = float(row['Calories'])
+            alt_val = float(c_row['Calories'])
             unit = "kcal"
         elif goal == 'lower_carb':
-            delta = float(target_row['Carbohydrates'] - row['Carbohydrates'])
+            delta = float(target_row['Carbohydrates'] - c_row['Carbohydrates'])
             if delta <= 0:
                 continue
             health_score = float(1.0 / (1.0 + np.exp(-delta / std_carbs)))
             target_val = float(target_row['Carbohydrates'])
-            alt_val = float(row['Carbohydrates'])
+            alt_val = float(c_row['Carbohydrates'])
             unit = "g"
         else:
             raise HTTPException(status_code=400, detail="Invalid health goal specified.")
 
-        balanced_score = float(w * max(0.0, sim) + (1.0 - w) * health_score)
+        seen_heads.add(head_token)
+        balanced_score = float(w * sim + (1.0 - w) * health_score)
 
         results.append({
-            "Ingredient": row['ingredient'],
+            "Ingredient": c_name,
+            "Food_Group": c_row['Food Group'],
             "Similarity": round(sim, 4),
             "Health_Score": round(health_score, 4),
             "Balanced_Score": round(balanced_score, 4),
@@ -570,11 +562,17 @@ def recommend_healthier_ingredients_helper(
             "Unit": unit
         })
 
+        if len(results) >= top_k:
+            break
+
     results.sort(key=lambda x: x["Balanced_Score"], reverse=True)
     return {
-        "Target_Ingredient": target_row['ingredient'],
+        "Target_Query": clean_name,
+        "Target_Ingredient": target_row['name'],
+        "Target_Food_Group": target_row['Food Group'],
         "Goal": goal,
         "Similarity_Weight": w,
+        "Serving_Basis": "per 100g",
         "Recommendations": results[:top_k]
     }
 
